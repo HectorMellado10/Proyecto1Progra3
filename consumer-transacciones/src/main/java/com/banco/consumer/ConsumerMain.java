@@ -1,5 +1,16 @@
 package com.banco.consumer;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+
 import com.banco.model.LoteTransacciones;
 import com.banco.model.Transaccion;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -8,15 +19,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.DeliverCallback;
-
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.util.LinkedHashSet;
-import java.util.Set;
-import java.util.concurrent.CountDownLatch;
+import com.rabbitmq.client.MessageProperties;
 
 public class ConsumerMain {
 
@@ -31,6 +34,12 @@ public class ConsumerMain {
     private static final String NOMBRE = "Hector Luis Gustavo Mellado Sarceño";
     private static final String CARNET = "0905-23-796";
     private static final String CORREO = "hmellados@miumg.edu.gt";
+
+    private static final String COLA_DUPLICADOS = "cola_duplicados";
+
+    private static final Set<String> IDS_PROCESADOS =
+            Collections.synchronizedSet(new HashSet<>());
+
     public static void main(String[] args) {
         try {
             ObjectMapper mapper = new ObjectMapper();
@@ -67,6 +76,7 @@ public class ConsumerMain {
         System.out.println("Bancos detectados: " + bancos);
         return bancos;
     }
+
     private static void escucharColas(Set<String> bancos, ObjectMapper mapper) throws Exception {
         ConnectionFactory factory = new ConnectionFactory();
         factory.setHost(RABBIT_HOST);
@@ -76,6 +86,7 @@ public class ConsumerMain {
         for (String banco : bancos) {
             Channel channel = connection.createChannel();
 
+            channel.queueDeclare(COLA_DUPLICADOS, true, false, false, null);
             channel.queueDeclare(banco, true, false, false, null);
             channel.basicQos(1);
 
@@ -87,6 +98,26 @@ public class ConsumerMain {
                     System.out.println("Mensaje recibido en " + banco + ": " + json);
 
                     Transaccion transaccion = mapper.readValue(json, Transaccion.class);
+                    String idTransaccion = transaccion.getIdTransaccion();
+
+                    System.out.println("Cola atendida: " + banco);
+                    System.out.println("ID recibido: " + idTransaccion);
+
+                    if (IDS_PROCESADOS.contains(idTransaccion)) {
+                        channel.basicPublish(
+                                "",
+                                COLA_DUPLICADOS,
+                                MessageProperties.PERSISTENT_TEXT_PLAIN,
+                                json.getBytes(StandardCharsets.UTF_8)
+                        );
+
+                        System.out.println("idTransaccion: " + idTransaccion);
+                        System.out.println("estado: duplicada");
+                        System.out.println("cola destino: " + COLA_DUPLICADOS);
+
+                        channel.basicAck(tag, false);
+                        return;
+                    }
 
                     boolean exito = enviarPost(transaccion, mapper);
 
@@ -96,6 +127,12 @@ public class ConsumerMain {
                     }
 
                     if (exito) {
+                        IDS_PROCESADOS.add(idTransaccion);
+
+                        System.out.println("idTransaccion: " + idTransaccion);
+                        System.out.println("estado: procesada");
+                        System.out.println("cola destino: POST");
+
                         channel.basicAck(tag, false);
                         System.out.println("ACK enviado.");
                     } else {
@@ -115,6 +152,7 @@ public class ConsumerMain {
 
         new CountDownLatch(1).await();
     }
+
     private static boolean enviarPost(Transaccion transaccion, ObjectMapper mapper) {
         try {
             HttpClient client = HttpClient.newHttpClient();
@@ -123,6 +161,7 @@ public class ConsumerMain {
             bodyNode.put("nombre", NOMBRE);
             bodyNode.put("carnet", CARNET);
             bodyNode.put("correo", CORREO);
+
             String body = mapper.writeValueAsString(bodyNode);
 
             HttpRequest request = HttpRequest.newBuilder()
